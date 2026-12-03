@@ -10,6 +10,12 @@
 //!   history before it is stored on the server, so a new device can read
 //!   it back.
 //!
+//! Both are symmetric or signature keys, so neither is exposed to "record
+//! now, decrypt later" quantum attacks the way key exchange is: AES-256 keeps
+//! a wide margin against quantum search, and a signature can only be forged
+//! by someone with a quantum computer at the time. The identity key format
+//! is versioned (see [`ED25519`]) so a post-quantum scheme can follow.
+//!
 //! The code is random rather than chosen because the server stores the
 //! encrypted backup: a chosen passphrase could be guessed by whoever holds
 //! the server's disk, a random 160-bit code cannot.
@@ -18,7 +24,7 @@ use aes_gcm::{
     Aes256Gcm, Nonce,
     aead::{Aead, KeyInit, Payload},
 };
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use hkdf::Hkdf;
 use sha2::{Digest, Sha256, Sha512};
 
@@ -138,6 +144,29 @@ fn device_statement(device_identity: &str, device_key: &[u8]) -> Vec<u8> {
     statement
 }
 
+/// Signature schemes an identity key can use, by their TLS/MLS code point.
+///
+/// Identity keys and device signatures are versioned so a post-quantum
+/// scheme (ML-DSA) can be added without breaking the keys people already
+/// verified:
+///
+/// * the original form is the bare 32-byte Ed25519 key and bare 64-byte
+///   signature. It stays valid forever, and keeps today's safety numbers.
+/// * any other scheme is written as its 2-byte code point followed by the
+///   key or signature, for example `0x0905 || ML-DSA-65 public key`.
+///
+/// Only Ed25519 is implemented today; see `docs/encryption.md`.
+pub const ED25519: u16 = 0x0807;
+
+/// Splits a published identity key into its scheme and key bytes.
+pub fn identity_key_scheme(identity_key: &[u8]) -> Option<(u16, &[u8])> {
+    if identity_key.len() == IDENTITY_KEY_BYTES {
+        return Some((ED25519, identity_key));
+    }
+    let (tag, key) = identity_key.split_first_chunk::<2>()?;
+    Some((u16::from_be_bytes(*tag), key))
+}
+
 /// Whether `signature` is the owner of `identity_key` vouching for a device.
 pub fn verify_device(
     identity_key: &[u8],
@@ -145,7 +174,31 @@ pub fn verify_device(
     device_key: &[u8],
     signature: &[u8],
 ) -> bool {
-    let Ok(key) = <[u8; IDENTITY_KEY_BYTES]>::try_from(identity_key) else {
+    let Some((scheme, key)) = identity_key_scheme(identity_key) else {
+        return false;
+    };
+    let statement = device_statement(device_identity, device_key);
+    match scheme {
+        ED25519 => {
+            // A tagged signature must match the key's scheme; a bare one is Ed25519.
+            let signature = match signature.split_first_chunk::<2>() {
+                Some((tag, rest)) if signature.len() != SIGNATURE_BYTES => {
+                    if u16::from_be_bytes(*tag) != ED25519 {
+                        return false;
+                    }
+                    rest
+                }
+                _ => signature,
+            };
+            verify_ed25519(key, &statement, signature)
+        }
+        // A scheme this build does not know: never treat it as verified.
+        _ => false,
+    }
+}
+
+fn verify_ed25519(key: &[u8], message: &[u8], signature: &[u8]) -> bool {
+    let Ok(key) = <[u8; IDENTITY_KEY_BYTES]>::try_from(key) else {
         return false;
     };
     let Ok(key) = VerifyingKey::from_bytes(&key) else {
@@ -154,8 +207,7 @@ pub fn verify_device(
     let Ok(signature) = Signature::from_slice(signature) else {
         return false;
     };
-    key.verify(&device_statement(device_identity, device_key), &signature)
-        .is_ok()
+    key.verify_strict(message, &signature).is_ok()
 }
 
 /// A number two people compare (in person, or over a call) to be sure

@@ -5,16 +5,24 @@ edition = "2024"
 license = "AGPL-3.0-only"
 
 [dependencies]
+# The OpenMLS crates are pinned exactly. The post-quantum ciphersuites come
+# from an IETF draft that is still changing, so an upgrade could change how
+# existing chats are encrypted. Upgrade them on purpose, and only with the
+# saved-state tests in tests/ passing (see docs/encryption.md).
 aes-gcm = "0.10.3"
 ed25519-dalek = "2.2.0"
 getrandom = "0.2.17"
 hkdf = "0.12.4"
 js-sys = "0.3.107"
-openmls = { version = "0.9.2", features = ["js"] }
-openmls_basic_credential = "0.6.0"
-openmls_memory_storage = "0.6.0"
-openmls_rust_crypto = "0.6.0"
-openmls_traits = "0.6.0"
+# The post-quantum suites are switched on in openmls_traits and
+# openmls_rust_crypto, not through openmls's own feature: that one also names
+# OpenMLS's optional SQLite storage, which then clashes with the server's
+# SQLite library when Cargo resolves the server's tests.
+openmls = { version = "=0.9.2", features = ["js"] }
+openmls_basic_credential = "=0.6.0"
+openmls_memory_storage = { version = "=0.6.0", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_rust_crypto = { version = "=0.6.0", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_traits = { version = "=0.6.0", features = ["draft-ietf-mls-pq-ciphersuites"] }
 sha2 = "0.10.9"
 tls_codec = "0.5.0"
 wasm-bindgen = "=0.2.130"

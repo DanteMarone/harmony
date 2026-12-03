@@ -31,6 +31,43 @@ const MAX_WELCOME_BYTES: usize = 1024 * 1024;
 const MAX_GROUP_MEMBERS: usize = 100;
 const EVENTS_PAGE: i64 = 200;
 
+/// MLS ciphersuites, by code point; the server only compares these numbers.
+/// The classic suite (X25519, AES-128-GCM, Ed25519).
+pub const CLASSIC: i64 = 0x0001;
+/// Post-quantum hybrid (ML-KEM-768 + X25519, AES-256-GCM, Ed25519).
+pub const PQ_HYBRID: i64 = 0x004E;
+/// Every suite chats may use, weakest first. A chat can only move up this list.
+const CIPHERSUITES: [i64; 2] = [CLASSIC, PQ_HYBRID];
+/// A device not seen for this long does not hold back a chat's upgrade: it is
+/// added back to the new key group once it returns with fresh key packages.
+const UPGRADE_IDLE_SECONDS: i64 = 30 * 24 * 60 * 60;
+
+pub fn is_known_ciphersuite(suite: i64) -> bool {
+    CIPHERSUITES.contains(&suite)
+}
+
+fn strength(suite: i64) -> Option<usize> {
+    CIPHERSUITES.iter().position(|s| *s == suite)
+}
+
+/// Whether every device holding the chat's keys (apart from long-idle ones)
+/// has a key package for `suite`, so a new key group in that suite can
+/// include them straight away.
+async fn ready_for(db: impl sqlx::SqliteExecutor<'_>, chat_id: &str, suite: i64) -> ApiResult<bool> {
+    let (missing,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM chat_devices c JOIN devices d ON d.id = c.device_id
+         WHERE c.chat_id = ?1 AND c.needs_rejoin = 0 AND d.revoked_at IS NULL
+           AND COALESCE(d.last_seen_at, d.created_at) >= ?3
+           AND NOT EXISTS (SELECT 1 FROM key_packages k WHERE k.device_id = d.id AND k.ciphersuite = ?2)",
+    )
+    .bind(chat_id)
+    .bind(suite)
+    .bind(now() - UPGRADE_IDLE_SECONDS)
+    .fetch_one(db)
+    .await?;
+    Ok(missing == 0)
+}
+
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/chats", get(list_chats).post(create_chat))
@@ -40,6 +77,7 @@ pub fn routes() -> Router<AppState> {
         .route("/chats/{id}/rejoin", post(request_rejoin))
         .route("/chats/{id}/claim", post(claim_key_packages))
         .route("/chats/{id}/commit", post(post_commit))
+        .route("/chats/{id}/upgrade", post(upgrade_chat))
         .route("/chats/{id}/messages", post(post_message))
         .route("/chats/{id}/events", get(list_events))
         .route("/welcomes", get(list_welcomes))
@@ -114,21 +152,41 @@ struct ChatInfo {
     members: Vec<MemberInfo>,
     /// Whether the calling device holds the chat's keys yet.
     joined: bool,
+    /// The MLS ciphersuite of the chat's current key group.
+    ciphersuite: i64,
+    /// The device that started the current key group.
+    started_by_device: Option<i64>,
+    /// A stronger ciphersuite every device in the chat is ready for, if any.
+    upgrade_to: Option<i64>,
 }
 
 async fn chat_info(db: &SqlitePool, chat_id: &str, device_id: i64) -> ApiResult<ChatInfo> {
-    let (id, kind, name, epoch, created_by, created_at): (
+    type Row = (
         String,
         String,
         Option<String>,
         i64,
         Option<i64>,
         i64,
-    ) = sqlx::query_as("SELECT id, kind, name, epoch, created_by, created_at FROM chats WHERE id = ?")
+        i64,
+        Option<i64>,
+    );
+    let (id, kind, name, epoch, created_by, created_at, ciphersuite, started_by_device): Row =
+        sqlx::query_as(
+            "SELECT id, kind, name, epoch, created_by, created_at, ciphersuite, started_by_device
+             FROM chats WHERE id = ?",
+        )
         .bind(chat_id)
         .fetch_optional(db)
         .await?
         .ok_or(ApiError::NotFound)?;
+    let strongest = *CIPHERSUITES.last().expect("at least one ciphersuite");
+    let upgrade_to =
+        if strength(ciphersuite) < strength(strongest) && ready_for(db, chat_id, strongest).await? {
+            Some(strongest)
+        } else {
+            None
+        };
     let members: Vec<(i64, String, String)> = sqlx::query_as(
         "SELECT u.id, u.username, u.display_name FROM chat_members m JOIN users u ON u.id = m.user_id
          WHERE m.chat_id = ? ORDER BY u.display_name COLLATE NOCASE",
@@ -163,6 +221,9 @@ async fn chat_info(db: &SqlitePool, chat_id: &str, device_id: i64) -> ApiResult<
             })
             .collect(),
         joined: joined.is_some(),
+        ciphersuite,
+        started_by_device,
+        upgrade_to,
     })
 }
 
@@ -196,6 +257,14 @@ struct CreateChat {
     name: Option<String>,
     /// The other people. The creator is always included.
     member_ids: Vec<i64>,
+    /// The ciphersuite the creating device starts the key group with.
+    /// Clients from before ciphersuites were versioned leave it out.
+    #[serde(default = "classic")]
+    ciphersuite: i64,
+}
+
+fn classic() -> i64 {
+    CLASSIC
 }
 
 async fn create_chat(
@@ -203,6 +272,9 @@ async fn create_chat(
     auth: DeviceAuth,
     Json(body): Json<CreateChat>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
+    if !is_known_ciphersuite(body.ciphersuite) {
+        return Err(ApiError::BadRequest("unknown ciphersuite"));
+    }
     let mut others: Vec<i64> = body
         .member_ids
         .into_iter()
@@ -244,7 +316,8 @@ async fn create_chat(
     let chat_id = random_token()?[..32].to_owned();
     let created = now();
     let inserted = sqlx::query(
-        "INSERT INTO chats (id, kind, name, dm_key, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?)
+        "INSERT INTO chats (id, kind, name, dm_key, created_by, created_at, ciphersuite, started_by_device)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(dm_key) DO NOTHING",
     )
     .bind(&chat_id)
@@ -253,6 +326,8 @@ async fn create_chat(
     .bind(&dm_key)
     .bind(auth.user.id)
     .bind(created)
+    .bind(body.ciphersuite)
+    .bind(auth.device_id)
     .execute(&mut *tx)
     .await?;
 
@@ -422,7 +497,8 @@ async fn pending(
          JOIN chat_members m ON m.user_id = d.user_id AND m.chat_id = ?1
          WHERE d.revoked_at IS NULL
            AND NOT EXISTS (SELECT 1 FROM chat_devices c WHERE c.chat_id = ?1 AND c.device_id = d.id)
-           AND EXISTS (SELECT 1 FROM key_packages k WHERE k.device_id = d.id)
+           AND EXISTS (SELECT 1 FROM key_packages k WHERE k.device_id = d.id
+                       AND k.ciphersuite = (SELECT ciphersuite FROM chats WHERE id = ?1))
          ORDER BY d.id",
     )
     .bind(&chat_id)
@@ -489,6 +565,11 @@ async fn claim_key_packages(
     require_device_in_chat(&state.db, &chat_id, &auth).await?;
     let mut claimed = Vec::new();
     let mut tx = state.db.begin().await?;
+    // Only key packages for the chat's own ciphersuite fit its key group.
+    let (suite,): (i64,) = sqlx::query_as("SELECT ciphersuite FROM chats WHERE id = ?")
+        .bind(&chat_id)
+        .fetch_one(&mut *tx)
+        .await?;
     for device_id in body.device_ids.iter().take(MAX_GROUP_MEMBERS * 4) {
         // Only devices of current members may be claimed for this chat.
         let owner: Option<(i64,)> = sqlx::query_as(
@@ -501,9 +582,11 @@ async fn claim_key_packages(
         .await?;
         let Some((user_id,)) = owner else { continue };
         let package: Option<(i64, bool, Vec<u8>)> = sqlx::query_as(
-            "SELECT id, last_resort, data FROM key_packages WHERE device_id = ? ORDER BY last_resort, id LIMIT 1",
+            "SELECT id, last_resort, data FROM key_packages WHERE device_id = ? AND ciphersuite = ?
+             ORDER BY last_resort, id LIMIT 1",
         )
         .bind(device_id)
+        .bind(suite)
         .fetch_optional(&mut *tx)
         .await?;
         let Some((package_id, last_resort, data)) = package else {
@@ -647,6 +730,93 @@ async fn post_commit(
         state.hub.notify(members, Notice::Welcome);
     }
     Ok(Json(json!({ "seq": seq, "epoch": body.epoch + 1 })))
+}
+
+#[derive(Deserialize)]
+struct UpgradeBody {
+    /// The epoch of the key group being replaced, as for any other post.
+    epoch: i64,
+    /// The suite of the replacement key group.
+    ciphersuite: i64,
+}
+
+/// Moves a chat to a stronger ciphersuite. MLS cannot change a key group's
+/// ciphersuite, so the calling device starts a new key group on its own and
+/// then adds everyone back the usual way, with key packages for the new
+/// suite. Every other device is taken out of the old group here: it stops
+/// receiving events, drops its old keys and waits to be added back.
+///
+/// Refused unless the suite is stronger than the current one, and every
+/// recently active device in the chat already has a key package for it, so
+/// nobody is left waiting.
+async fn upgrade_chat(
+    State(state): State<AppState>,
+    auth: DeviceAuth,
+    Path(chat_id): Path<String>,
+    Json(body): Json<UpgradeBody>,
+) -> ApiResult<Json<Value>> {
+    require_device_in_chat(&state.db, &chat_id, &auth).await?;
+    let Some(target) = strength(body.ciphersuite) else {
+        return Err(ApiError::BadRequest("unknown ciphersuite"));
+    };
+    let mut tx = state.db.begin().await?;
+    let (current,): (i64,) = sqlx::query_as("SELECT ciphersuite FROM chats WHERE id = ?")
+        .bind(&chat_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    if strength(current).is_some_and(|c| c >= target) {
+        return Err(ApiError::Conflict(
+            "the chat already uses this ciphersuite or a stronger one",
+        ));
+    }
+    if !ready_for(&mut *tx, &chat_id, body.ciphersuite).await? {
+        return Err(ApiError::Conflict(
+            "not every device in the chat can use this ciphersuite yet",
+        ));
+    }
+    // Checked again inside the transaction, together with the epoch, so a
+    // concurrent key change or upgrade makes this one fail cleanly.
+    let moved = sqlx::query(
+        "UPDATE chats SET ciphersuite = ?1, epoch = 0, started_by_device = ?2
+         WHERE id = ?3 AND epoch = ?4 AND ciphersuite = ?5",
+    )
+    .bind(body.ciphersuite)
+    .bind(auth.device_id)
+    .bind(&chat_id)
+    .bind(body.epoch)
+    .bind(current)
+    .execute(&mut *tx)
+    .await?;
+    if moved.rows_affected() == 0 {
+        return Err(ApiError::Conflict(
+            "the chat changed; fetch new events and try again",
+        ));
+    }
+    let (last_seq,): (i64,) = sqlx::query_as("SELECT COALESCE(MAX(seq), 0) FROM events WHERE chat_id = ?")
+        .bind(&chat_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM chat_devices WHERE chat_id = ? AND device_id != ?")
+        .bind(&chat_id)
+        .bind(auth.device_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE chat_devices SET joined_seq = ? WHERE chat_id = ? AND device_id = ?")
+        .bind(last_seq)
+        .bind(&chat_id)
+        .bind(auth.device_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM welcomes WHERE chat_id = ?")
+        .bind(&chat_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+
+    let members = member_ids(&state.db, &chat_id).await?;
+    state.hub.notify(members, Notice::Chats);
+    notify_chat(&state, &chat_id).await?;
+    Ok(Json(json!({ "epoch": 0, "ciphersuite": body.ciphersuite })))
 }
 
 #[derive(Deserialize)]

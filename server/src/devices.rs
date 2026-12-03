@@ -2,7 +2,7 @@
 
 use axum::{
     Json, Router,
-    extract::{FromRequestParts, Path, State},
+    extract::{FromRequestParts, Path, Query, State},
     http::{StatusCode, request::Parts},
     routing::{delete, get, put},
 };
@@ -208,6 +208,20 @@ struct KeyPackageUpload {
     #[serde(default)]
     one_time: Vec<String>,
     last_resort: Option<String>,
+    /// Which MLS ciphersuite the packages are for. Clients from before
+    /// ciphersuites were versioned leave it out: theirs are classic.
+    #[serde(default = "classic")]
+    ciphersuite: i64,
+}
+
+fn classic() -> i64 {
+    crate::chats::CLASSIC
+}
+
+#[derive(Deserialize)]
+struct KeyPackageCountQuery {
+    #[serde(default = "classic")]
+    ciphersuite: i64,
 }
 
 async fn upload_key_packages(
@@ -218,6 +232,10 @@ async fn upload_key_packages(
 ) -> ApiResult<StatusCode> {
     if id != auth.device_id {
         return Err(ApiError::Forbidden);
+    }
+    let suite = body.ciphersuite;
+    if !crate::chats::is_known_ciphersuite(suite) {
+        return Err(ApiError::BadRequest("unknown ciphersuite"));
     }
     let one_time: Vec<Vec<u8>> = body
         .one_time
@@ -231,31 +249,40 @@ async fn upload_key_packages(
         .transpose()?;
 
     let mut tx = state.db.begin().await?;
-    let (existing,): (i64,) =
-        sqlx::query_as("SELECT COUNT(*) FROM key_packages WHERE device_id = ? AND last_resort = 0")
-            .bind(id)
-            .fetch_one(&mut *tx)
-            .await?;
+    let (existing,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM key_packages WHERE device_id = ? AND ciphersuite = ? AND last_resort = 0",
+    )
+    .bind(id)
+    .bind(suite)
+    .fetch_one(&mut *tx)
+    .await?;
     if existing + one_time.len() as i64 > MAX_ONE_TIME_PACKAGES {
         return Err(ApiError::BadRequest("too many key packages"));
     }
     for data in one_time {
-        sqlx::query("INSERT INTO key_packages (device_id, last_resort, data) VALUES (?, 0, ?)")
-            .bind(id)
-            .bind(data)
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(
+            "INSERT INTO key_packages (device_id, ciphersuite, last_resort, data) VALUES (?, ?, 0, ?)",
+        )
+        .bind(id)
+        .bind(suite)
+        .bind(data)
+        .execute(&mut *tx)
+        .await?;
     }
     if let Some(data) = last_resort {
-        sqlx::query("DELETE FROM key_packages WHERE device_id = ? AND last_resort = 1")
+        sqlx::query("DELETE FROM key_packages WHERE device_id = ? AND ciphersuite = ? AND last_resort = 1")
             .bind(id)
+            .bind(suite)
             .execute(&mut *tx)
             .await?;
-        sqlx::query("INSERT INTO key_packages (device_id, last_resort, data) VALUES (?, 1, ?)")
-            .bind(id)
-            .bind(data)
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(
+            "INSERT INTO key_packages (device_id, ciphersuite, last_resort, data) VALUES (?, ?, 1, ?)",
+        )
+        .bind(id)
+        .bind(suite)
+        .bind(data)
+        .execute(&mut *tx)
+        .await?;
     }
     tx.commit().await?;
 
@@ -274,20 +301,22 @@ async fn count_key_packages(
     State(state): State<AppState>,
     auth: DeviceAuth,
     Path(id): Path<i64>,
+    Query(query): Query<KeyPackageCountQuery>,
 ) -> ApiResult<Json<Value>> {
     if id != auth.device_id {
         return Err(ApiError::Forbidden);
     }
-    let (one_time,): (i64,) =
-        sqlx::query_as("SELECT COUNT(*) FROM key_packages WHERE device_id = ? AND last_resort = 0")
-            .bind(id)
-            .fetch_one(&state.db)
-            .await?;
-    let (last_resort,): (i64,) =
-        sqlx::query_as("SELECT COUNT(*) FROM key_packages WHERE device_id = ? AND last_resort = 1")
-            .bind(id)
-            .fetch_one(&state.db)
-            .await?;
+    let count = |last_resort: i64| {
+        sqlx::query_as::<_, (i64,)>(
+            "SELECT COUNT(*) FROM key_packages WHERE device_id = ? AND ciphersuite = ? AND last_resort = ?",
+        )
+        .bind(id)
+        .bind(query.ciphersuite)
+        .bind(last_resort)
+        .fetch_one(&state.db)
+    };
+    let (one_time,) = count(0).await?;
+    let (last_resort,) = count(1).await?;
     Ok(Json(
         json!({ "one_time": one_time, "last_resort": last_resort > 0 }),
     ))

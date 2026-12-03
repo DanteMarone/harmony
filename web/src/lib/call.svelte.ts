@@ -15,7 +15,7 @@ import {
   Track,
 } from 'livekit-client'
 import E2EEWorker from 'livekit-client/e2ee-worker?worker'
-import { api, ApiError } from './api'
+import { api, ApiError, toBase64 } from './api'
 import type { Engine } from './engine.svelte'
 
 /** Must match LiveKit's keyring size: keys for this many recent epochs are kept. */
@@ -30,7 +30,9 @@ class EpochKeyProvider extends BaseKeyProvider {
   constructor() {
     // A wrong key is never "fixed" by ratcheting: it means a device is not
     // in the chat, or is a moment behind.
-    super({ sharedKey: true, ratchetWindowSize: 0, failureTolerance: -1, keyringSize: KEYRING })
+    // AES-256-GCM frames (LiveKit's default is AES-128), matching the
+    // 256-bit keys of the post-quantum chat ciphersuite.
+    super({ sharedKey: true, ratchetWindowSize: 0, failureTolerance: -1, keyringSize: KEYRING, keySize: 256 })
   }
 
   async setEpochKey(secret: Uint8Array, epoch: number) {
@@ -65,7 +67,7 @@ export class Call {
 
   private room: Room | null = null
   private keys = new EpochKeyProvider()
-  private epoch = -1
+  private keyFingerprint = ''
   private timers: ReturnType<typeof setInterval>[] = []
   private audio = new Map<string, HTMLMediaElement>()
   private onExit = () => api.leaveCallOnExit(this.chatId)
@@ -184,9 +186,13 @@ export class Call {
       else throw new Error('This device cannot read this chat yet.')
       return
     }
-    if (epoch === this.epoch) return
-    this.epoch = epoch
-    await this.keys.setEpochKey(this.engine.callKey(this.chatId), epoch)
+    // Compare the key itself, not just the epoch: upgrading a chat to a new
+    // ciphersuite starts a new key group whose epochs count from 0 again.
+    const key = this.engine.callKey(this.chatId)
+    const fingerprint = `${epoch}:${toBase64(key)}`
+    if (fingerprint === this.keyFingerprint) return
+    this.keyFingerprint = fingerprint
+    await this.keys.setEpochKey(key, epoch)
     this.refreshMembers()
   }
 

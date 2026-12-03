@@ -4,7 +4,7 @@ use js_sys::{Array, Uint8Array};
 use wasm_bindgen::prelude::*;
 
 use crate::{
-    device::{Device, Error, Processed},
+    device::{self, Device, Error, Processed},
     recovery::{self, Recovery},
 };
 
@@ -87,16 +87,22 @@ impl WasmDevice {
 
     /// Returns an array of `Uint8Array`.
     #[wasm_bindgen(js_name = keyPackages)]
-    pub fn key_packages(&self, count: usize, last_resort: bool) -> Result<Array, JsError> {
+    pub fn key_packages(&self, count: usize, last_resort: bool, ciphersuite: u16) -> Result<Array, JsError> {
         self.0
-            .key_packages(count, last_resort)
+            .key_packages(count, last_resort, ciphersuite)
             .map(bytes_array)
             .map_err(js)
     }
 
     #[wasm_bindgen(js_name = createChat)]
-    pub fn create_chat(&self, chat_id: &str) -> Result<(), JsError> {
-        self.0.create_chat(chat_id).map_err(js)
+    pub fn create_chat(&self, chat_id: &str, ciphersuite: u16) -> Result<(), JsError> {
+        self.0.create_chat(chat_id, ciphersuite).map_err(js)
+    }
+
+    /// The ciphersuite this device's copy of the chat uses.
+    #[wasm_bindgen(js_name = chatCiphersuite)]
+    pub fn chat_ciphersuite(&self, chat_id: &str) -> Result<u16, JsError> {
+        self.0.chat_ciphersuite(chat_id).map_err(js)
     }
 
     #[wasm_bindgen(js_name = hasChat)]
@@ -257,4 +263,22 @@ pub fn seal_backup(key: &[u8], context: &str, plaintext: &[u8]) -> Result<Vec<u8
 #[wasm_bindgen(js_name = openBackup)]
 pub fn open_backup(key: &[u8], context: &str, sealed: &[u8]) -> Result<Vec<u8>, JsError> {
     recovery::open(key, context, sealed).map_err(js)
+}
+
+/// The ciphersuite new chats use and existing chats are upgraded to.
+#[wasm_bindgen(js_name = preferredCiphersuite)]
+pub fn preferred_ciphersuite() -> u16 {
+    device::PREFERRED
+}
+
+/// Every ciphersuite this build can use, weakest first.
+#[wasm_bindgen(js_name = supportedCiphersuites)]
+pub fn supported_ciphersuites() -> Vec<u16> {
+    device::SUPPORTED.to_vec()
+}
+
+/// A readable name for a ciphersuite.
+#[wasm_bindgen(js_name = describeCiphersuite)]
+pub fn describe_ciphersuite(ciphersuite: u16) -> String {
+    device::describe(ciphersuite).to_owned()
 }

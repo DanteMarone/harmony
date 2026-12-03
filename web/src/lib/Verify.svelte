@@ -13,6 +13,7 @@
   const status = $derived(engine.trustStatus(userId, chatId))
   const number = $derived(engine.safetyNumber(userId))
   const isMe = $derived(userId === engine.me.id)
+  const encryption = $derived(chatId ? engine.chatEncryption(chatId) : null)
 </script>
 
 <div class="backdrop" role="presentation" onclick={(e) => e.target === e.currentTarget && onClose()}>
@@ -57,6 +58,16 @@
           <button class="link" onclick={onRecovery}>Enter recovery code</button>
         </p>
       {/if}
+    {/if}
+    {#if encryption}
+      <p class="hint encryption">
+        {#if encryption.postQuantum}
+          This chat uses post-quantum encryption ({encryption.description}).
+        {:else}
+          This chat still uses classic encryption ({encryption.description}). It moves to post-quantum encryption
+          automatically once every device in it has updated Harmony.
+        {/if}
+      </p>
     {/if}
 
     <div class="actions">

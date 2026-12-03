@@ -5,7 +5,17 @@
 // (key packages) or encrypted (messages, key changes). Decrypted messages
 // and private keys stay in the browser's own storage.
 
-import init, { Device, openBackup, Recovery, safetyNumber, sealBackup, verifyDevice } from '../../wasm/harmony_crypto'
+import init, {
+  describeCiphersuite,
+  Device,
+  openBackup,
+  preferredCiphersuite,
+  Recovery,
+  safetyNumber,
+  sealBackup,
+  supportedCiphersuites,
+  verifyDevice,
+} from '../../wasm/harmony_crypto'
 import wasmUrl from '../../wasm/harmony_crypto_bg.wasm?url'
 import {
   api,
@@ -206,18 +216,24 @@ export class Engine {
     await this.persist()
   }
 
-  /** Keeps enough key packages on the server for others to add this device while it is offline. */
+  /**
+   * Keeps enough key packages on the server for others to add this device
+   * while it is offline: a supply for each ciphersuite, because chats not yet
+   * upgraded to the post-quantum one still need classic packages.
+   */
   private async topUpKeyPackages() {
-    const count = await api.keyPackageCount(this.deviceId)
-    const missing = ONE_TIME_KEY_PACKAGES - count.one_time
-    if (missing < ONE_TIME_KEY_PACKAGES / 2 && count.last_resort) return
-    const oneTime = (this.device.keyPackages(Math.max(missing, 0), false) as Uint8Array[]).map(toBase64)
-    const lastResort = count.last_resort
-      ? undefined
-      : toBase64((this.device.keyPackages(1, true) as Uint8Array[])[0])
-    // Save first: the private halves of these packages live in the device state.
-    await this.persist()
-    await api.uploadKeyPackages(this.deviceId, oneTime, lastResort)
+    for (const suite of supportedCiphersuites()) {
+      const count = await api.keyPackageCount(this.deviceId, suite)
+      const missing = ONE_TIME_KEY_PACKAGES - count.one_time
+      if (missing < ONE_TIME_KEY_PACKAGES / 2 && count.last_resort) continue
+      const oneTime = (this.device.keyPackages(Math.max(missing, 0), false, suite) as Uint8Array[]).map(toBase64)
+      const lastResort = count.last_resort
+        ? undefined
+        : toBase64((this.device.keyPackages(1, true, suite) as Uint8Array[])[0])
+      // Save first: the private halves of these packages live in the device state.
+      await this.persist()
+      await api.uploadKeyPackages(this.deviceId, suite, oneTime, lastResort)
+    }
   }
 
   // -- saving ------------------------------------------------------------------
@@ -417,11 +433,30 @@ export class Engine {
       }
       return
     }
-    if (!hasKeys) {
+    // This device started the chat's current key group (by creating the
+    // chat, or by moving it to a new ciphersuite) and nobody has joined yet.
+    const startedHere =
+      chat.epoch === 0 &&
+      (chat.started_by_device === this.deviceId ||
+        (chat.started_by_device === null && chat.created_by === this.me.id && chat.last_seq === 0))
+    if (hasKeys && this.device.chatCiphersuite(chat.id) !== chat.ciphersuite) {
+      // The chat moved to another ciphersuite while this device still holds
+      // keys for the old key group. Either we started the move and were
+      // interrupted, or the old keys are useless now and an invitation to
+      // the new group is waiting: the next sync picks it up (or, if there
+      // is none, asks to be let back in).
+      this.device.deleteChat(chat.id)
+      await this.persist()
+      if (!startedHere) {
+        void this.refresh(new Set([chat.id]))
+        return
+      }
+    }
+    if (!this.device.hasChat(chat.id)) {
       if (meta.broken) return
-      if (chat.created_by === this.me.id && chat.epoch === 0 && chat.last_seq === 0) {
-        // We created this chat but were interrupted before starting its keys.
-        this.device.createChat(chat.id)
+      if (startedHere) {
+        // We started this key group but were interrupted before saving its keys.
+        this.device.createChat(chat.id, chat.ciphersuite)
         await this.persist({ chats: [this.metaCopy(chat.id)] })
       } else {
         // The server thinks this device has the keys, but it does not. Ask to be added back.
@@ -432,8 +467,40 @@ export class Engine {
 
     for (let round = 0; round < 8; round++) {
       if (!(await this.pullEvents(chat))) return
-      if (!(await this.reconcile(chat, round))) return
+      if (!(await this.reconcile(chat, round))) break
     }
+    await this.upgrade(chat)
+  }
+
+  /**
+   * Moves a chat to a stronger ciphersuite (from classic to post-quantum)
+   * once every device in it is ready. MLS cannot change a key group's
+   * ciphersuite, so this device starts a new key group on its own and then
+   * adds everyone back with key packages for the new suite. The server lets
+   * exactly one device do this; the others are told they left the old group.
+   */
+  private async upgrade(chat: ChatInfo) {
+    const target = chat.upgrade_to
+    if (target === null || target === chat.ciphersuite || !supportedCiphersuites().includes(target)) return
+    // Never move a chat to anything but what this build prefers, whatever the server suggests.
+    if (target !== preferredCiphersuite()) return
+    if (!this.device.hasChat(chat.id) || this.device.chatCiphersuite(chat.id) !== chat.ciphersuite) return
+    if (this.metaFor(chat.id).pendingCommit) return
+    // Every member's devices see the same offer. The chat's creator goes first.
+    // If one of them got there first, the server refuses the others below.
+    if (chat.created_by !== this.me.id) await sleep(1000 + Math.random() * 3000)
+    try {
+      await api.upgradeChat(chat.id, this.device.epoch(chat.id), target)
+    } catch (err) {
+      // 409: another device moved it first, the chat changed, or a device is not ready.
+      if (!isStatus(err, 409)) console.error('could not upgrade chat', chat.id, err)
+      return
+    }
+    this.device.deleteChat(chat.id)
+    this.device.createChat(chat.id, target)
+    await this.persist({ chats: [this.metaCopy(chat.id)] })
+    // Add everyone back to the new key group.
+    void this.refresh(new Set([chat.id]))
   }
 
   /** Fetches and applies new events. Returns false if the chat cannot be used right now. */
@@ -984,12 +1051,23 @@ export class Engine {
     await this.store.save({ chats: [this.metaCopy(chatId)] })
   }
 
+  /**
+   * How a chat is encrypted on this device: whether its key exchange resists
+   * a future quantum computer, and the ciphersuite in words.
+   */
+  chatEncryption(chatId: string): { postQuantum: boolean; description: string } | null {
+    if (!this.device?.hasChat(chatId)) return null
+    const suite = this.device.chatCiphersuite(chatId)
+    return { postQuantum: suite === preferredCiphersuite(), description: describeCiphersuite(suite) }
+  }
+
   /** Starts a DM (one other person) or a group chat, and returns its id. */
   async createChat(kind: 'dm' | 'group', memberIds: number[], name?: string): Promise<string> {
-    const { created, chat } = await api.createChat(kind, memberIds, name)
+    const suite = preferredCiphersuite()
+    const { created, chat } = await api.createChat(kind, memberIds, suite, name)
     if (created) {
       await this.enqueue(chat.id, async () => {
-        this.device.createChat(chat.id)
+        this.device.createChat(chat.id, suite)
         await this.persist({ chats: [this.metaCopy(chat.id)] })
       })
     }

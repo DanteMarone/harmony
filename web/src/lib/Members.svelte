@@ -21,6 +21,7 @@
   let error = $state('')
 
   const isCreator = $derived(chat.created_by === engine.me.id)
+  const encryption = $derived(engine.chatEncryption(chat.id))
   const candidates = $derived(engine.users.filter((u) => !chat.members.some((m) => m.user_id === u.id)))
 
   async function run(action: () => Promise<void>) {
@@ -48,6 +49,16 @@
 <div class="backdrop" role="presentation" onclick={(e) => e.target === e.currentTarget && onClose()}>
   <div class="dialog card">
     <h2>{chat.name}: members</h2>
+    {#if encryption}
+      <p class="hint encryption">
+        {#if encryption.postQuantum}
+          This chat uses post-quantum encryption ({encryption.description}).
+        {:else}
+          This chat still uses classic encryption ({encryption.description}). It moves to post-quantum encryption
+          automatically once every device in it has updated Harmony.
+        {/if}
+      </p>
+    {/if}
     <ul class="rows">
       {#each chat.members as member (member.user_id)}
         <li>
