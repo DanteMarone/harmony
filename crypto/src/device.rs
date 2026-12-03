@@ -6,8 +6,57 @@ use openmls_memory_storage::MemoryStorage;
 use openmls_rust_crypto::RustCrypto;
 use openmls_traits::OpenMlsProvider;
 
-/// The mandatory-to-implement MLS ciphersuite: X25519, AES-128-GCM, SHA-256, Ed25519.
-const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
+/// MLS ciphersuites, by their 16-bit code point. Every chat (MLS group) uses
+/// exactly one, fixed when the group is created. Changing it means starting
+/// a new group for the chat; see `docs/encryption.md`.
+///
+/// The classic suite every MLS implementation must support: X25519 key
+/// exchange, AES-128-GCM, SHA-256, Ed25519 signatures. Not safe against a
+/// future quantum computer: traffic recorded today could be decrypted then.
+pub const CLASSIC: u16 = 0x0001;
+
+/// Post-quantum hybrid: key exchange is ML-KEM-768 (FIPS 203) combined with
+/// X25519, so it stays secure as long as *either* holds. AES-256-GCM,
+/// SHA-384, Ed25519 signatures. From draft-ietf-mls-pq-ciphersuites; the
+/// code point is the one OpenMLS uses until the RFC assigns a final one.
+pub const PQ_HYBRID: u16 = 0x004E;
+
+/// What new chats use, and what existing chats are upgraded to.
+pub const PREFERRED: u16 = PQ_HYBRID;
+
+/// Every suite this build can use, weakest first. A device never starts a
+/// chat with anything but [`PREFERRED`]; it can still join and read chats
+/// that have not been upgraded yet.
+pub const SUPPORTED: [u16; 2] = [CLASSIC, PQ_HYBRID];
+
+/// Every supported suite signs with Ed25519, so one signature key per device
+/// covers them all and device verification carries over an upgrade.
+/// A suite with a different signature scheme (such as ML-DSA) would need a
+/// second key; see `docs/encryption.md`.
+const SIGNATURE_SCHEME: SignatureScheme = SignatureScheme::ED25519;
+
+fn suite(code: u16) -> Result<Ciphersuite> {
+    if !SUPPORTED.contains(&code) {
+        return Err(Error(format!("ciphersuite 0x{code:04x} is not supported")));
+    }
+    let suite = Ciphersuite::try_from(code).map_err(err("ciphersuite"))?;
+    debug_assert_eq!(suite.signature_algorithm(), SIGNATURE_SCHEME);
+    Ok(suite)
+}
+
+/// Whether `code` is a suite this build supports.
+pub fn is_supported(code: u16) -> bool {
+    SUPPORTED.contains(&code)
+}
+
+/// A readable name for a suite, for the interface and error messages.
+pub fn describe(code: u16) -> &'static str {
+    match code {
+        CLASSIC => "X25519, AES-128-GCM, Ed25519",
+        PQ_HYBRID => "ML-KEM-768 + X25519 hybrid, AES-256-GCM, Ed25519",
+        _ => "unknown",
+    }
+}
 const STATE_MAGIC: &[u8; 8] = b"HRMNYDV1";
 
 #[derive(Debug)]
@@ -79,8 +128,7 @@ impl Device {
     /// devices will check it against, for example `u12:d34`.
     pub fn create(identity: &str) -> Result<Self> {
         let provider = Provider::default();
-        let signer =
-            SignatureKeyPair::new(CIPHERSUITE.signature_algorithm()).map_err(err("key generation"))?;
+        let signer = SignatureKeyPair::new(SIGNATURE_SCHEME).map_err(err("key generation"))?;
         signer
             .store(provider.storage())
             .map_err(err("storing signature key"))?;
@@ -147,9 +195,8 @@ impl Device {
             .values
             .write()
             .map_err(err("writing key store"))? = values;
-        let signer =
-            SignatureKeyPair::read(provider.storage(), &public_key, CIPHERSUITE.signature_algorithm())
-                .ok_or_else(|| Error("saved device state has no signature key".into()))?;
+        let signer = SignatureKeyPair::read(provider.storage(), &public_key, SIGNATURE_SCHEME)
+            .ok_or_else(|| Error("saved device state has no signature key".into()))?;
         Ok(Self {
             provider,
             identity,
@@ -161,8 +208,10 @@ impl Device {
 
     /// Makes `count` key packages: one-time tokens that let other devices add
     /// this one to a chat while it is offline. A last-resort package may be
-    /// reused when the one-time ones run out.
-    pub fn key_packages(&self, count: usize, last_resort: bool) -> Result<Vec<Vec<u8>>> {
+    /// reused when the one-time ones run out. A key package only fits chats
+    /// using its `ciphersuite`, so a device keeps a supply for each.
+    pub fn key_packages(&self, count: usize, last_resort: bool, ciphersuite: u16) -> Result<Vec<Vec<u8>>> {
+        let ciphersuite = suite(ciphersuite)?;
         (0..count)
             .map(|_| {
                 let mut builder = KeyPackage::builder().leaf_node_capabilities(capabilities());
@@ -170,7 +219,7 @@ impl Device {
                     builder = builder.mark_as_last_resort();
                 }
                 let bundle = builder
-                    .build(CIPHERSUITE, &self.provider, &self.signer, self.credential())
+                    .build(ciphersuite, &self.provider, &self.signer, self.credential())
                     .map_err(err("building key package"))?;
                 bundle
                     .key_package()
@@ -182,10 +231,11 @@ impl Device {
 
     // -- chats -----------------------------------------------------------------
 
-    /// Starts a new chat containing only this device.
-    pub fn create_chat(&self, chat_id: &str) -> Result<()> {
+    /// Starts a new chat containing only this device, using `ciphersuite`
+    /// (normally [`PREFERRED`]).
+    pub fn create_chat(&self, chat_id: &str, ciphersuite: u16) -> Result<()> {
         let config = MlsGroupCreateConfig::builder()
-            .ciphersuite(CIPHERSUITE)
+            .ciphersuite(suite(ciphersuite)?)
             .capabilities(capabilities())
             .wire_format_policy(PURE_CIPHERTEXT_WIRE_FORMAT_POLICY)
             .use_ratchet_tree_extension(true)
@@ -200,6 +250,11 @@ impl Device {
         )
         .map_err(err("creating chat"))?;
         Ok(())
+    }
+
+    /// The ciphersuite this device's copy of the chat uses.
+    pub fn chat_ciphersuite(&self, chat_id: &str) -> Result<u16> {
+        Ok(self.group(chat_id)?.ciphersuite() as u16)
     }
 
     pub fn has_chat(&self, chat_id: &str) -> bool {
@@ -253,6 +308,7 @@ impl Device {
         remove: &[String],
     ) -> Result<Commit> {
         let mut group = self.group(chat_id)?;
+        let ciphersuite = group.ciphersuite();
 
         let mut key_packages = Vec::with_capacity(add.len());
         for (expected_identity, bytes) in add {
@@ -260,6 +316,13 @@ impl Device {
                 .map_err(err("decoding key package"))?
                 .validate(self.provider.crypto(), ProtocolVersion::Mls10)
                 .map_err(err("key package failed validation"))?;
+            if key_package.ciphersuite() != ciphersuite {
+                return Err(Error(format!(
+                    "key package for {expected_identity} uses ciphersuite 0x{:04x}, the chat uses 0x{:04x}",
+                    key_package.ciphersuite() as u16,
+                    ciphersuite as u16
+                )));
+            }
             let actual = identity_of(key_package.leaf_node().credential())?;
             if &actual != expected_identity {
                 return Err(Error(format!(
@@ -335,10 +398,11 @@ impl Device {
             .use_ratchet_tree_extension(true)
             .padding_size(64)
             .build();
-        let group = StagedWelcome::new_from_welcome(&self.provider, &config, welcome, None)
-            .map_err(err("reading welcome"))?
-            .into_group(&self.provider)
-            .map_err(err("joining chat"))?;
+        let staged = StagedWelcome::new_from_welcome(&self.provider, &config, welcome, None)
+            .map_err(err("reading welcome"))?;
+        // Only join chats in a suite this build chose to support.
+        suite(staged.group_context().ciphersuite() as u16)?;
+        let group = staged.into_group(&self.provider).map_err(err("joining chat"))?;
         String::from_utf8(group.group_id().as_slice().to_vec()).map_err(err("chat id"))
     }
 
@@ -406,10 +470,21 @@ impl Device {
     }
 }
 
-/// Every device declares support for last-resort key packages, so one can
-/// always be added to a chat even after its one-time key packages run out.
+/// Every device declares the ciphersuites it supports, and support for
+/// last-resort key packages, so one can always be added to a chat even after
+/// its one-time key packages run out.
 fn capabilities() -> Capabilities {
-    Capabilities::new(None, None, Some(&[ExtensionType::LastResort]), None, None)
+    let suites: Vec<Ciphersuite> = SUPPORTED
+        .iter()
+        .map(|code| Ciphersuite::try_from(*code).expect("supported suites are known to OpenMLS"))
+        .collect();
+    Capabilities::new(
+        None,
+        Some(&suites),
+        Some(&[ExtensionType::LastResort]),
+        None,
+        None,
+    )
 }
 
 fn identity_of(credential: &Credential) -> Result<String> {

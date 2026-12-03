@@ -16,8 +16,10 @@ have every person upload their audio to every other person.
    exporter secret for the current epoch). Every device in the chat derives
    the same key; nobody else can, including Harmony and LiveKit.
 3. Every audio frame is encrypted with that key in the browser before it is
-   sent (LiveKit's end-to-end encryption, using insertable streams). LiveKit
-   forwards frames it cannot read.
+   sent (LiveKit's end-to-end encryption, using insertable streams), with
+   AES-256-GCM. LiveKit forwards frames it cannot read. Once a chat uses the
+   post-quantum ciphersuite, the call key inherits that protection (see
+   [encryption.md](encryption.md#post-quantum-encryption)).
 4. When the chat's membership changes, its epoch changes, and every device in
    the call switches to the new epoch's key. A removed member's device cannot
    derive it, so it stops hearing the call. The last 16 epochs' keys are kept

@@ -13,4 +13,6 @@ pub mod recovery;
 #[cfg(target_arch = "wasm32")]
 mod wasm;
 
-pub use device::{Commit, Device, Error, Processed};
+pub use device::{
+    CLASSIC, Commit, Device, Error, PQ_HYBRID, PREFERRED, Processed, SUPPORTED, describe, is_supported,
+};

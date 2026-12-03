@@ -81,6 +81,12 @@ export interface ChatInfo {
   members: ChatMember[]
   /** Whether this device holds the chat's keys yet. */
   joined: boolean
+  /** The MLS ciphersuite of the chat's current key group (see docs/encryption.md). */
+  ciphersuite: number
+  /** The device that started the current key group. */
+  started_by_device: number | null
+  /** A stronger ciphersuite every device in the chat is ready for, if any. */
+  upgrade_to: number | null
 }
 
 export interface PendingDevice {
@@ -168,14 +174,19 @@ export const api = {
   listDevices: () => request<OwnDevice[]>('GET', '/devices'),
   renameDevice: (device: number, name: string) => request<void>('PUT', `/devices/${device}/name`, { name }),
   revokeDevice: (device: number) => request<void>('DELETE', `/devices/${device}`),
-  keyPackageCount: (device: number) =>
-    request<{ one_time: number; last_resort: boolean }>('GET', `/devices/${device}/key-packages`),
-  uploadKeyPackages: (device: number, one_time: string[], last_resort?: string) =>
-    request<void>('POST', `/devices/${device}/key-packages`, { one_time, last_resort }),
+  keyPackageCount: (device: number, ciphersuite = 1) =>
+    request<{ one_time: number; last_resort: boolean }>(
+      'GET',
+      `/devices/${device}/key-packages?ciphersuite=${ciphersuite}`,
+    ),
+  uploadKeyPackages: (device: number, ciphersuite: number, one_time: string[], last_resort?: string) =>
+    request<void>('POST', `/devices/${device}/key-packages`, { one_time, last_resort, ciphersuite }),
 
   chats: () => request<ChatInfo[]>('GET', '/chats'),
-  createChat: (kind: 'dm' | 'group', member_ids: number[], name?: string) =>
-    request<{ created: boolean; chat: ChatInfo }>('POST', '/chats', { kind, member_ids, name }),
+  createChat: (kind: 'dm' | 'group', member_ids: number[], ciphersuite: number, name?: string) =>
+    request<{ created: boolean; chat: ChatInfo }>('POST', '/chats', { kind, member_ids, name, ciphersuite }),
+  upgradeChat: (chat: string, epoch: number, ciphersuite: number) =>
+    request<{ epoch: number; ciphersuite: number }>('POST', `/chats/${chat}/upgrade`, { epoch, ciphersuite }),
   addMembers: (chat: string, user_ids: number[]) =>
     request<void>('POST', `/chats/${chat}/members`, { user_ids }),
   removeMember: (chat: string, user: number) => request<void>('DELETE', `/chats/${chat}/members/${user}`),

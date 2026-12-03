@@ -1,4 +1,4 @@
-use harmony_crypto::{Device, recovery};
+use harmony_crypto::{Device, PREFERRED, recovery};
 use recovery::Recovery;
 
 #[test]
@@ -84,8 +84,8 @@ fn chat_members_can_be_checked_against_identity_keys() {
     let owner = Recovery::generate().unwrap();
     let alice = Device::create("u1:d1").unwrap();
     let bob = Device::create("u2:d2").unwrap();
-    alice.create_chat("c").unwrap();
-    let package = bob.key_packages(1, false).unwrap().remove(0);
+    alice.create_chat("c", PREFERRED).unwrap();
+    let package = bob.key_packages(1, false, PREFERRED).unwrap().remove(0);
     alice
         .change_members("c", &[("u2:d2".into(), package)], &[])
         .unwrap();
@@ -141,4 +141,47 @@ fn backup_records_open_only_with_the_right_key_and_place() {
     *tampered.last_mut().unwrap() ^= 1;
     assert!(recovery::open(&key, "u1/chat/5", &tampered).is_err());
     assert!(recovery::open(&key, "u1/chat/5", &[1, 2, 3]).is_err());
+}
+
+#[test]
+fn identity_keys_are_versioned() {
+    let owner = Recovery::generate().unwrap();
+    let device = Device::create("u1:d1").unwrap();
+    let key = device.signature_public_key();
+    let signature = owner.sign_device("u1:d1", &key);
+
+    // Today's keys stay in their original bare form, so safety numbers
+    // people already compared do not change.
+    let bare = owner.identity_key();
+    assert_eq!(bare.len(), recovery::IDENTITY_KEY_BYTES);
+    assert_eq!(
+        recovery::identity_key_scheme(&bare),
+        Some((recovery::ED25519, bare.as_slice()))
+    );
+
+    // The tagged form of the same key and signature is accepted too.
+    let mut tagged_key = recovery::ED25519.to_be_bytes().to_vec();
+    tagged_key.extend_from_slice(&bare);
+    let mut tagged_signature = recovery::ED25519.to_be_bytes().to_vec();
+    tagged_signature.extend_from_slice(&signature);
+    assert!(recovery::verify_device(&tagged_key, "u1:d1", &key, &signature));
+    assert!(recovery::verify_device(
+        &tagged_key,
+        "u1:d1",
+        &key,
+        &tagged_signature
+    ));
+    assert!(recovery::verify_device(&bare, "u1:d1", &key, &tagged_signature));
+
+    // A signature tagged for another scheme does not pass as Ed25519.
+    let mut mislabelled = 0x0905u16.to_be_bytes().to_vec();
+    mislabelled.extend_from_slice(&signature);
+    assert!(!recovery::verify_device(&bare, "u1:d1", &key, &mislabelled));
+
+    // A scheme this build does not implement (here ML-DSA-65's code point)
+    // is never treated as verified.
+    let mut unknown = 0x0905u16.to_be_bytes().to_vec();
+    unknown.extend_from_slice(&[7; 1952]);
+    assert_eq!(recovery::identity_key_scheme(&unknown).unwrap().0, 0x0905);
+    assert!(!recovery::verify_device(&unknown, "u1:d1", &key, &signature));
 }

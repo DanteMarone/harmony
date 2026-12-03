@@ -8,7 +8,7 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use harmony_crypto::{
-    Device, Processed,
+    CLASSIC, Device, PQ_HYBRID, Processed,
     recovery::{self, Recovery},
 };
 use harmony_server::{AppState, app, auth, config::Config};
@@ -118,12 +118,12 @@ impl Client {
         client.mls = Device::create(device["identity"].as_str().unwrap()).unwrap();
         let one_time: Vec<String> = client
             .mls
-            .key_packages(3, false)
+            .key_packages(3, false, CLASSIC)
             .unwrap()
             .iter()
             .map(|p| B64.encode(p))
             .collect();
-        let last_resort = B64.encode(&client.mls.key_packages(1, true).unwrap()[0]);
+        let last_resort = B64.encode(&client.mls.key_packages(1, true, CLASSIC).unwrap()[0]);
         client
             .ok(
                 "POST",
@@ -279,7 +279,7 @@ async fn direct_message_end_to_end() {
         .await;
     assert_eq!(created["created"], true);
     let chat = created["chat"]["id"].as_str().unwrap().to_owned();
-    alice.mls.create_chat(&chat).unwrap();
+    alice.mls.create_chat(&chat, CLASSIC).unwrap();
 
     // Opening the same DM again, from either side, returns the same chat.
     let again = bob
@@ -360,7 +360,7 @@ async fn group_membership_and_access_control() {
         )
         .await;
     let chat = created["chat"]["id"].as_str().unwrap().to_owned();
-    alice.mls.create_chat(&chat).unwrap();
+    alice.mls.create_chat(&chat, CLASSIC).unwrap();
     assert!(alice.reconcile(&chat).await);
     let mut bob_cursor = bob.accept_welcomes().await[0].1;
     assert_eq!(alice.send(&chat, "before carol").await, StatusCode::CREATED);
@@ -474,7 +474,7 @@ async fn stale_epoch_is_refused() {
         )
         .await;
     let chat = created["chat"]["id"].as_str().unwrap().to_owned();
-    alice.mls.create_chat(&chat).unwrap();
+    alice.mls.create_chat(&chat, CLASSIC).unwrap();
     alice.reconcile(&chat).await;
     let bob_cursor = bob.accept_welcomes().await[0].1;
 
@@ -509,7 +509,7 @@ async fn a_second_device_is_added_to_existing_chats() {
         )
         .await;
     let chat = created["chat"]["id"].as_str().unwrap().to_owned();
-    alice.mls.create_chat(&chat).unwrap();
+    alice.mls.create_chat(&chat, CLASSIC).unwrap();
     alice.reconcile(&chat).await;
     bob.accept_welcomes().await;
 
@@ -602,7 +602,7 @@ async fn a_device_that_lost_its_keys_is_let_back_in() {
         )
         .await;
     let chat = created["chat"]["id"].as_str().unwrap().to_owned();
-    alice.mls.create_chat(&chat).unwrap();
+    alice.mls.create_chat(&chat, CLASSIC).unwrap();
     alice.reconcile(&chat).await;
     bob.accept_welcomes().await;
 
@@ -791,7 +791,7 @@ async fn history_backup_is_private_and_restorable() {
         )
         .await;
     let chat = created["chat"]["id"].as_str().unwrap().to_owned();
-    alice.mls.create_chat(&chat).unwrap();
+    alice.mls.create_chat(&chat, CLASSIC).unwrap();
     assert!(alice.reconcile(&chat).await);
     let after = bob.accept_welcomes().await[0].1;
     assert_eq!(alice.send(&chat, "first").await, StatusCode::CREATED);
@@ -961,7 +961,7 @@ async fn a_device_can_be_signed_out_remotely() {
         )
         .await;
     let chat = created["chat"]["id"].as_str().unwrap().to_owned();
-    alice.mls.create_chat(&chat).unwrap();
+    alice.mls.create_chat(&chat, CLASSIC).unwrap();
     assert!(alice.reconcile(&chat).await);
     bob.accept_welcomes().await;
     let laptop_cursor = laptop.accept_welcomes().await[0].1;
@@ -1087,4 +1087,199 @@ async fn a_device_can_be_signed_out_remotely() {
         !matches!(laptop.mls.process(&chat, &data), Ok(Processed::Message { .. })),
         "the removed laptop cannot decrypt new messages"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Ciphersuites: post-quantum chats, and upgrading classic ones
+// ---------------------------------------------------------------------------
+
+impl Client {
+    /// Uploads key packages for `suite`, as an up-to-date app does for each suite it supports.
+    async fn upload_packages(&self, suite: u16) {
+        let one_time: Vec<String> = self
+            .mls
+            .key_packages(3, false, suite)
+            .unwrap()
+            .iter()
+            .map(|p| B64.encode(p))
+            .collect();
+        let last_resort = B64.encode(&self.mls.key_packages(1, true, suite).unwrap()[0]);
+        self.ok(
+            "POST",
+            &format!("/api/devices/{}/key-packages", self.device_id),
+            Some(json!({ "one_time": one_time, "last_resort": last_resort, "ciphersuite": suite })),
+        )
+        .await;
+    }
+
+    async fn chat_info(&self, chat: &str) -> Value {
+        let chats = self.ok("GET", "/api/chats", None).await;
+        chats
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == chat)
+            .unwrap()
+            .clone()
+    }
+}
+
+#[tokio::test]
+async fn new_chats_can_be_post_quantum() {
+    let s = server().await;
+    let bootstrap = auth::bootstrap_invite(&s.state.db).await.unwrap().unwrap();
+    let alice = Client::join_server(&s, &bootstrap, "alice").await;
+    let bob = Client::join_server(&s, &invite(&alice).await, "bob").await;
+
+    let created = alice
+        .ok(
+            "POST",
+            "/api/chats",
+            Some(json!({ "kind": "dm", "member_ids": [bob.user_id], "ciphersuite": PQ_HYBRID })),
+        )
+        .await;
+    let chat = created["chat"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(created["chat"]["ciphersuite"], PQ_HYBRID);
+    assert_eq!(created["chat"]["started_by_device"], alice.device_id);
+    alice.mls.create_chat(&chat, PQ_HYBRID).unwrap();
+
+    // Bob only has classic key packages so far (an app from before the
+    // upgrade): he is not offered for adding, and none of his packages are handed out.
+    assert!(!alice.reconcile(&chat).await);
+    let (status, _) = alice
+        .call(
+            "POST",
+            &format!("/api/devices/{}/key-packages", alice.device_id),
+            Some(json!({ "one_time": [], "ciphersuite": 0xBEEF })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Once his app uploads post-quantum packages, he is added with one.
+    bob.upload_packages(PQ_HYBRID).await;
+    let count = bob
+        .ok(
+            "GET",
+            &format!(
+                "/api/devices/{}/key-packages?ciphersuite={PQ_HYBRID}",
+                bob.device_id
+            ),
+            None,
+        )
+        .await;
+    assert_eq!(count, json!({ "one_time": 3, "last_resort": true }));
+    assert!(alice.reconcile(&chat).await);
+    let joined = bob.accept_welcomes().await;
+    assert_eq!(bob.mls.chat_ciphersuite(&chat).unwrap(), PQ_HYBRID);
+    assert_eq!(alice.send(&chat, "post-quantum hello").await, StatusCode::CREATED);
+    let (texts, _) = bob.read(&chat, joined[0].1).await;
+    assert_eq!(texts, ["post-quantum hello"]);
+
+    // Only a post-quantum package was used: the classic ones are untouched.
+    let classic = bob
+        .ok(
+            "GET",
+            &format!("/api/devices/{}/key-packages", bob.device_id),
+            None,
+        )
+        .await;
+    assert_eq!(classic, json!({ "one_time": 3, "last_resort": true }));
+}
+
+#[tokio::test]
+async fn a_classic_chat_is_upgraded_to_post_quantum() {
+    let s = server().await;
+    let bootstrap = auth::bootstrap_invite(&s.state.db).await.unwrap().unwrap();
+    let alice = Client::join_server(&s, &bootstrap, "alice").await;
+    let bob = Client::join_server(&s, &invite(&alice).await, "bob").await;
+
+    // A chat made before the upgrade: no ciphersuite given, so classic.
+    let created = alice
+        .ok(
+            "POST",
+            "/api/chats",
+            Some(json!({ "kind": "group", "name": "old", "member_ids": [bob.user_id] })),
+        )
+        .await;
+    let chat = created["chat"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(created["chat"]["ciphersuite"], CLASSIC);
+    alice.mls.create_chat(&chat, CLASSIC).unwrap();
+    assert!(alice.reconcile(&chat).await);
+    bob.accept_welcomes().await;
+    assert_eq!(alice.send(&chat, "classic message").await, StatusCode::CREATED);
+
+    // Not offered until every device in the chat has a post-quantum key package.
+    assert_eq!(alice.chat_info(&chat).await["upgrade_to"], Value::Null);
+    alice.upload_packages(PQ_HYBRID).await;
+    let upgrade = json!({ "epoch": alice.mls.epoch(&chat).unwrap(), "ciphersuite": PQ_HYBRID });
+    let (status, _) = alice
+        .call(
+            "POST",
+            &format!("/api/chats/{chat}/upgrade"),
+            Some(upgrade.clone()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "Bob's device is not ready yet");
+    bob.upload_packages(PQ_HYBRID).await;
+    assert_eq!(alice.chat_info(&chat).await["upgrade_to"], PQ_HYBRID);
+
+    // A stale epoch, an unknown suite or an outsider are refused.
+    let stale = json!({ "epoch": 0, "ciphersuite": PQ_HYBRID });
+    let (status, _) = alice
+        .call("POST", &format!("/api/chats/{chat}/upgrade"), Some(stale))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let unknown = json!({ "epoch": alice.mls.epoch(&chat).unwrap(), "ciphersuite": 0xBEEF });
+    let (status, _) = alice
+        .call("POST", &format!("/api/chats/{chat}/upgrade"), Some(unknown))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Alice's device moves the chat over and starts the new key group.
+    let moved = alice
+        .ok(
+            "POST",
+            &format!("/api/chats/{chat}/upgrade"),
+            Some(upgrade.clone()),
+        )
+        .await;
+    assert_eq!(moved, json!({ "epoch": 0, "ciphersuite": PQ_HYBRID }));
+    alice.mls.delete_chat(&chat).unwrap();
+    alice.mls.create_chat(&chat, PQ_HYBRID).unwrap();
+    let info = alice.chat_info(&chat).await;
+    assert_eq!(info["ciphersuite"], PQ_HYBRID);
+    assert_eq!(info["epoch"], 0);
+    assert_eq!(info["started_by_device"], alice.device_id);
+    assert_eq!(info["upgrade_to"], Value::Null);
+
+    // Doing it twice, or going back to classic, is refused.
+    let (status, _) = alice
+        .call("POST", &format!("/api/chats/{chat}/upgrade"), Some(upgrade))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let back = json!({ "epoch": 0, "ciphersuite": CLASSIC });
+    let (status, _) = alice
+        .call("POST", &format!("/api/chats/{chat}/upgrade"), Some(back))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // Bob's device is out of the old key group: it can no longer read or post
+    // with its classic keys, and sees that it is waiting to be added back.
+    assert_eq!(bob.chat_info(&chat).await["joined"], false);
+    assert_eq!(bob.send(&chat, "old keys").await, StatusCode::CONFLICT);
+    let (status, _) = bob.call("GET", &format!("/api/chats/{chat}/events"), None).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // Alice's device adds Bob back with a post-quantum key package.
+    assert!(alice.reconcile(&chat).await);
+    bob.mls.delete_chat(&chat).unwrap();
+    let joined = bob.accept_welcomes().await;
+    assert_eq!(joined.len(), 1);
+    assert_eq!(bob.mls.chat_ciphersuite(&chat).unwrap(), PQ_HYBRID);
+    assert_eq!(alice.send(&chat, "now post-quantum").await, StatusCode::CREATED);
+    let (texts, _) = bob.read(&chat, joined[0].1).await;
+    assert_eq!(texts, ["now post-quantum"]);
+    assert_eq!(bob.send(&chat, "agreed").await, StatusCode::CREATED);
+    let (texts, _) = alice.read(&chat, joined[0].1).await;
+    assert_eq!(texts, ["agreed"]);
 }
